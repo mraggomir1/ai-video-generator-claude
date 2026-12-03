@@ -238,7 +238,46 @@ Report: output path, duration, resolution/fps, loudness, and a one-line EDL summ
 
 ---
 
-## 10. Gotchas
+## 10. User's reference style — "gameplay montage, letterboxed vertical"
+
+The user supplied a reference edit (63 s, 576x1024, 30 fps; a 3D battlegrounds-type
+game montage). When the user says "как в референсе" / "in the reference style",
+reproduce these traits (measured from the file, not guessed):
+
+- **Frame:** game footage center-cropped to roughly square (~12:13) and placed in
+  the middle of a 9:16 canvas with solid black bars top and bottom (picture area
+  ≈ y 23 %–84 %). No blurred background, no zoom-to-fill.
+  ```bash
+  -vf "crop=ih*0.92:ih,scale=1080:-2:flags=lanczos,pad=1080:1920:0:(oh-ih)/2*1.17:black,setsar=1,fps=30"
+  ```
+  (the `*1.17` puts the picture slightly below center, like the reference; use
+  `(oh-ih)/2` for exact center.)
+- **Look:** cool, desaturated grey palette; the colored effects (VFX flashes,
+  rings, characters) are what pop. Keep grading neutral/slightly desaturated:
+  `eq=saturation=0.85:contrast=1.05`.
+- **Intro (0-4 s):** ~0.25 s fade from black into a slow, cinematic hero moment
+  (power-up / special move with a ring effect), then the **creator tag as a
+  glowing title** — tall white letters with a soft white glow, centered over the
+  action, on screen ≈ 2.7-3.7 s, then gameplay continues. Use the user's own
+  name/nickname, never the reference creator's.
+  Glow title recipe (tested):
+  ```bash
+  ffmpeg -i IN -filter_complex "color=c=black@0:s=1080x1920:d=DUR,format=rgba,drawtext=fontfile=FONT:text='NAME':fontsize=170:fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2:enable='between(t,2.7,3.7)',split[t1][t2];[t2]gblur=sigma=18[glow];[0:v][glow]overlay[b];[b][t1]overlay,format=yuv420p[v]" -map "[v]" -map 0:a? -c:v libx264 -crf 18 -c:a copy OUT.mp4
+  ```
+  A tall condensed display font matches best; fall back to a bold sans if none is installed.
+- **Pacing:** few hard cuts, long continuous combat sequences (≈10-14 s each; cuts
+  at ~3.7, 13.3, 23.1, 37.2, 47.2, 58.9 s). The energy comes from the gameplay and
+  music, not from fast cutting. No transitions besides hard cuts.
+- **Audio:** one music track for the whole video, loud and compressed
+  (≈ −12 LUFS integrated, LRA ≈ 3 LU — flatter than the −14 default); game sound
+  under it. Music fades out at the end (last ~1 s) to silence.
+- **Length:** ~60 s. No on-screen captions besides the title.
+- **Do not copy:** platform watermarks, the TikTok end card or the original
+  creator's name — those were added by the platform/author, not part of the style.
+
+---
+
+## 11. Gotchas
 
 - `concat -c copy` only works when every input has identical codec params — always
   normalize first. Mismatched timebases cause stutter or A/V drift.
