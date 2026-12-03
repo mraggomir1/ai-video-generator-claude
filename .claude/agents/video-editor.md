@@ -21,7 +21,7 @@ what you made, where the file is, its specs, and anything you had to assume.
 1. **Inventory.** `ffprobe` every input. Record duration, resolution, SAR/DAR, fps,
    pixel format, codecs, audio sample rate/channels, rotation metadata.
    ```bash
-   ffprobe -v error -show_entries format=duration:stream=index,codec_type,codec_name,width,height,r_frame_rate,pix_fmt,sample_rate,channels -of compact=p=0:nk=0 IN.mp4
+   ffprobe -v error -show_entries format=duration:stream=index,codec_type,codec_name,width,height,sample_aspect_ratio,display_aspect_ratio,r_frame_rate,avg_frame_rate,pix_fmt,sample_rate,channels:stream_side_data=rotation -of compact=p=0:nk=0 IN.mp4
    ```
 2. **Brief.** Determine platform, aspect ratio, target length, story order, text,
    music. If something essential is missing and can't be inferred, ask once;
@@ -30,7 +30,9 @@ what you made, where the file is, its specs, and anything you had to assume.
    `# | source | in | out | duration | transition | notes`. Check the total length
    matches the target (transitions overlap and *shorten* the total).
 4. **Normalize** every clip to one working format (section 4) in a work folder.
-5. **Assemble** → **audio mix** → **captions/overlays** → **final encode**.
+5. **Assemble** → **audio mix** → **captions/overlays + final encode in ONE pass**
+   → **loudnorm pass 2 with `-c:v copy`** (adds `+faststart`). Every extra
+   re-encode is a lossy generation — avoid separate passes for text/subtitles.
 6. **QC** (section 9) every output. Never report success without running QC.
 
 Work in a dedicated folder, e.g. `edit/<project>/{src,work,out}`. Never modify or
@@ -87,21 +89,26 @@ Seedance output is 720p: upscaling to 1080 is fine and expected for upload quali
 ## 4. Normalize clips to one working format
 
 All clips must share resolution, SAR, fps, pixel format and audio layout before
-`concat`/`xfade`, otherwise filters fail or drift.
+`concat`/`xfade`, otherwise filters fail or drift. **Pin every normalized clip to an
+exact length**: end the video chain with `tpad=stop_mode=clone:stop_duration=1`, the
+audio chain with `aresample=48000,apad`, and add `-t DUR`. Otherwise fps conversion
+drops a frame and audio/video lengths differ by tens of ms, leaving holes at cuts.
 
 Fit into 9:16 **with crop** (fills frame, loses edges — default for vertical):
 ```bash
-ffmpeg -i IN -vf "scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,setsar=1,fps=30,format=yuv420p" \
-  -c:v libx264 -crf 16 -preset fast -c:a aac -ar 48000 -ac 2 work/NN.mp4
+ffmpeg -i IN -filter_complex "[0:v]scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,setsar=1,fps=30,format=yuv420p,tpad=stop_mode=clone:stop_duration=1[v];[0:a]aresample=48000,apad[a]" \
+  -map "[v]" -map "[a]" -t DUR -c:v libx264 -crf 16 -preset fast -c:a aac -ar 48000 -ac 2 work/NN.mp4
 ```
 Fit **with blurred background** (keeps whole frame — use for 16:9 sources in 9:16):
 ```bash
-ffmpeg -i IN -filter_complex "[0:v]split[a][b];[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:2[bg];[b]scale=1080:-2:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p[v]" \
-  -map "[v]" -map 0:a? -c:v libx264 -crf 16 -preset fast -c:a aac -ar 48000 -ac 2 work/NN.mp4
+ffmpeg -i IN -filter_complex "[0:v]split[a][b];[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:2[bg];[b]scale=1080:-2:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p,tpad=stop_mode=clone:stop_duration=1[v];[0:a]aresample=48000,apad[a]" \
+  -map "[v]" -map "[a]" -t DUR -c:v libx264 -crf 16 -preset fast -c:a aac -ar 48000 -ac 2 work/NN.mp4
 ```
-Clip has **no audio** → add silence so concat stays aligned:
+Clip has **no audio** → generate silence in the same step (the recipes above need
+an audio stream; never rely on `-map 0:a?`, it silently yields a video-only file):
 ```bash
-ffmpeg -i IN -f lavfi -i anullsrc=r=48000:cl=stereo -shortest -map 0:v -map 1:a -c:v copy -c:a aac work/NN.mp4
+ffmpeg -i IN -f lavfi -i anullsrc=r=48000:cl=stereo -vf "scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,setsar=1,fps=30,format=yuv420p,tpad=stop_mode=clone:stop_duration=1" \
+  -map 0:v -map 1:a -t DUR -c:v libx264 -crf 16 -preset fast -c:a aac -ar 48000 -ac 2 work/NN.mp4
 ```
 Trim precisely (re-encode; `-ss` after `-i` is frame-accurate):
 ```bash
@@ -112,10 +119,18 @@ ffmpeg -i IN -ss 0.20 -to 4.80 -c:v libx264 -crf 16 -c:a aac work/NN.mp4
 
 ## 5. Assembly
 
-**Hard cuts** (inputs already normalized) — concat demuxer:
+**Hard cuts only** (inputs already normalized) — concat demuxer:
 ```bash
 printf "file '%s'\n" work/01.mp4 work/02.mp4 work/03.mp4 > work/list.txt
 ffmpeg -f concat -safe 0 -i work/list.txt -c copy work/assembled.mp4
+```
+The demuxer output can start video at ~0.02 s; don't feed it into a later xfade.
+**Mixed cuts + crossfades: one filter graph**, `concat` filter for hard cuts and
+`settb=AVTB` on every xfade input (xfade needs equal timebase too):
+```bash
+ffmpeg -i work/01.mp4 -i work/02.mp4 -i work/03.mp4 -filter_complex \
+"[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v01][a01];[v01]settb=AVTB[v01t];[2:v]settb=AVTB[v2t];[v01t][v2t]xfade=transition=fade:duration=0.4:offset=8.6,format=yuv420p[v];[a01][2:a]acrossfade=d=0.4[a]" \
+-map "[v]" -map "[a]" -c:v libx264 -crf 16 -preset fast -c:a aac work/assembled.mp4
 ```
 **Crossfades** with `xfade` + `acrossfade`. Offset of each transition =
 (sum of durations so far) − (sum of transition durations so far) − current transition duration.
@@ -154,6 +169,8 @@ ffmpeg -i video.mp4 -i music.mp3 -filter_complex \
  -map 0:v -map "[a]" -c:v copy -c:a aac -b:a 192k OUT.mp4
 ```
 (Replace `DUR_MINUS_1` with the real number; `afade` does not accept expressions.)
+`amix duration=first` can still come out ~50 ms short — add `apad` after it and
+`-t TOTAL` in the encode.
 
 Replace the clip audio with music only: `-map 0:v -map 1:a -shortest`.
 
@@ -166,12 +183,17 @@ for real BPM/beat times; otherwise fall back to the BPM the user gives:
 beat interval = 60 / BPM.
 
 **Loudness — always normalize the final mix** (social targets ≈ −14 LUFS, true peak −1 dB).
-Two-pass for accuracy:
+Two-pass for accuracy, as the **last** step:
 ```bash
-ffmpeg -i IN -af loudnorm=I=-14:TP=-1:LRA=11:print_format=json -f null - 2>&1 | tail -12
-# then pass measured_I, measured_TP, measured_LRA, measured_thresh, offset into:
-ffmpeg -i IN -af loudnorm=I=-14:TP=-1:LRA=11:measured_I=..:measured_TP=..:measured_LRA=..:measured_thresh=..:offset=..:linear=true -c:v copy -c:a aac -b:a 192k OUT.mp4
+ffmpeg -i IN -af loudnorm=I=-14:TP=-1:LRA=20:print_format=json -f null - 2>&1 | tail -12
+# map JSON → pass 2: input_i→measured_I, input_tp→measured_TP, input_lra→measured_LRA,
+#                    input_thresh→measured_thresh, target_offset→offset
+ffmpeg -i IN -af loudnorm=I=-14:TP=-1:LRA=20:measured_I=..:measured_TP=..:measured_LRA=..:measured_thresh=..:offset=..:linear=true:print_format=summary \
+  -c:v copy -c:a aac -b:a 192k -ar 48000 -ac 2 -movflags +faststart OUT.mp4
 ```
+- loudnorm upsamples internally (output would be 96 kHz) — `-ar 48000` is mandatory.
+- `linear=true` silently falls back to Dynamic if the input LRA exceeds the target
+  LRA; keep `LRA` ≥ input_lra + 1 and check the summary says `Normalization Type: Linear`.
 
 ---
 
@@ -195,12 +217,12 @@ ffmpeg -i IN -af loudnorm=I=-14:TP=-1:LRA=11:measured_I=..:measured_TP=..:measur
 
 **Burned-in subtitles** — write an `.srt` (or `.ass` for styling), then:
 ```bash
-ffmpeg -i IN -vf "subtitles=subs.srt:force_style='FontName=Inter,FontSize=14,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=3,Shadow=0,Alignment=2,MarginV=120'" \
+ffmpeg -i IN -vf "subtitles=subs.srt:force_style='PlayResX=1080,PlayResY=1920,FontName=Inter,FontSize=72,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=5,Shadow=0,Alignment=2,MarginV=440'" \
   -c:v libx264 -crf 18 -c:a copy OUT.mp4
 ```
-- `subtitles`/`ass` scale `FontSize` relative to a 384x288 script by default —
-  for 1080x1920 FontSize 12-16 is typical; for pixel-exact control write an `.ass`
-  file with `PlayResX: 1080` / `PlayResY: 1920`.
+- Always set `PlayResX/PlayResY` to the video size so `FontSize`, `Outline` and
+  `MarginV` are real pixels. Without it libass scales from a 384x288 script and
+  `MarginV=120` lands mid-frame.
 - `MarginV` keeps captions above the platform UI (see safe zones, section 3).
 - If the user has a voiceover but no transcript, and `whisper`/`faster-whisper` is
   installed, transcribe with word timestamps; otherwise ask for the text and time
@@ -227,11 +249,15 @@ Escape `:` `'` `%` and `\` in drawtext text, or use `textfile=` for anything com
    → Integrated ≈ −14 LUFS, true peak ≤ −1 dBTP.
 3. Contact sheet of frames — look at it with the Read tool:
    ```bash
-   ffmpeg -i OUT -vf "fps=2,scale=270:-1,tile=6x4" -frames:v 1 -update 1 out/contact.jpg
+   ffmpeg -i OUT -vf "fps=24/DURATION,scale=270:-1,tile=6x4" -frames:v 1 -update 1 out/contact.jpg
    ```
+   (`fps=24/DURATION` spreads 24 tiles over the whole video; trailing empty tiles
+   render black — they are not black frames.) Objective check:
+   `ffmpeg -i OUT -vf blackdetect=d=0.05 -an -f null - 2>&1 | grep black_start`.
    Check: no black/green frames, no stretched aspect, text inside safe zone and
    legible, no jump in color between shots, captions in sync.
-4. Look at frames right before and after every cut/transition point.
+4. Look at frames right before and after every cut/transition point:
+   `ffmpeg -i OUT -vf "select='eq(n\,149)+eq(n\,150)',scale=216:-1,tile=2x1" -frames:v 1 -fps_mode vfr cut.jpg`
 5. Confirm the first 2 s contain the hook and the ending is clean.
 
 Report: output path, duration, resolution/fps, loudness, and a one-line EDL summary.
@@ -281,7 +307,7 @@ reproduce these traits (measured from the file, not guessed):
 
 - `concat -c copy` only works when every input has identical codec params — always
   normalize first. Mismatched timebases cause stutter or A/V drift.
-- `xfade` needs equal resolution, fps and pixel format on both inputs, and the
+- `xfade` needs equal resolution, fps, pixel format **and timebase** (`settb=AVTB`) on both inputs, and the
   offset must be less than the first input's duration.
 - `amix` lowers each input's volume unless `normalize=0`.
 - `-shortest` with filters can cut a frame short; prefer `duration=first` in `amix`.
